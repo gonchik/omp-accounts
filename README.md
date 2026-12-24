@@ -37,6 +37,8 @@ omp plugin link /path/to/omp-accounts
 /accounts policy unset <account>
 /accounts policy status
 
+/accounts drain <hours>|off|status         use up accounts whose weekly quota resets soon
+
 /accounts login [provider]                 pre-fills /login in the editor
 /accounts logout [account]                 remove a stored account
 
@@ -75,6 +77,16 @@ Policies are stored in omp's `auth.accountPolicies`:
 
 A manual pin (`/accounts set`) is not moved by policies.
 
+### Using up quota before it resets
+
+```
+/accounts drain 24
+```
+
+Accounts whose weekly or longer quota resets within 24 hours are used first, down to zero, so the remainder is not lost. `2d` means two days; the limit is 30 days. The soonest reset goes first. The rule applies to all providers and all sessions, and is checked about once a minute.
+
+It works by raising the account's policy (priority, no reserve) in memory while it qualifies; your own policies in `config.yml` are not changed. omp still skips an account while its 5-hour quota is spent. Running sessions switch accounts too, which costs one prompt-cache rebuild. Sessions pinned with `/accounts set` do not move.
+
 ### Model fallback
 
 ```
@@ -94,10 +106,11 @@ By default omp asks before switching at the reserve. To switch without asking: `
 
 ## Configuration
 
-Project rules are in `<agent dir>/accounts.config.json` (`$PI_CODING_AGENT_DIR` or `~/.omp/agent`). Values are omp identity keys, as listed by `omp usage accounts`:
+Project rules and the drain rule are in `<agent dir>/accounts.config.json` (`$PI_CODING_AGENT_DIR` or `~/.omp/agent`). Values are omp identity keys, as listed by `omp usage accounts`:
 
 ```json
 {
+  "drainHours": 24,
   "projects": {
     "/Users/me/work/corp": { "anthropic": ["email:me@corp.com|org:1234"] }
   }

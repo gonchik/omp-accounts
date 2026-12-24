@@ -13,12 +13,15 @@ const DEFAULTS: Record<string, unknown> = {
 	"retry.modelFallback": true,
 };
 let stored: Record<string, unknown> = {};
+let overrides: Record<string, unknown> = {};
 const flush = mock(async () => {});
 mock.module("@oh-my-pi/pi-coding-agent/config/registry", () => ({
 	lookup: (id: string) =>
 		id in DEFAULTS
 			? {
-					get: () => stored[id] ?? DEFAULTS[id],
+					get: () => overrides[id] ?? stored[id] ?? DEFAULTS[id],
+					override: (_scope: unknown, value: unknown) => void (overrides[id] = value),
+					clearOverride: () => void delete overrides[id],
 					set: (_scope: unknown, value: unknown) => void (stored[id] = value),
 					setEntry: (_scope: unknown, key: string, value: unknown) => {
 						const next = { ...(stored[id] as Record<string, unknown> | undefined) };
@@ -26,7 +29,7 @@ mock.module("@oh-my-pi/pi-coding-agent/config/registry", () => ({
 						else next[key] = value;
 						stored[id] = next;
 					},
-					provenance: () => (id in stored ? "global" : "default"),
+					provenance: () => (id in overrides ? "runtime" : id in stored ? "global" : "default"),
 				}
 			: undefined,
 }));
@@ -38,8 +41,10 @@ const {
 	buildSubcommandInlineHint,
 	describeLimit,
 	effectiveRules,
+	findDraining,
 	mainCwdFromSessionFile,
 	parseConfig,
+	parseDrainHours,
 	parseModelFallbackCommand,
 	parsePolicyFields,
 	policyError,
@@ -58,6 +63,7 @@ beforeEach(() => {
 	configFile = path.join(root, "accounts.config.json");
 	process.env.PI_CODING_AGENT_DIR = root;
 	stored = {};
+	overrides = {};
 	flush.mockReset();
 });
 
@@ -106,7 +112,7 @@ function harness(options: { cwd?: string; kind?: "main" | "sub"; sessionFile?: s
 		},
 	};
 	const removeById = mock(async () => true);
-	const reports = mock(async () => [
+	const reports = mock(async (): Promise<unknown[]> => [
 		{
 			metadata: { credentialId: 2 },
 			limits: [
@@ -452,6 +458,105 @@ describe("quota in /accounts list", () => {
 		expect(describeLimit(limit("AI Credits", "Monthly", 125 * minute), 0)).toBe("AI Credits (Monthly): 50% left, resets in 2h 5m");
 		expect(describeLimit(limit("5 hours", "5 hours", 1), 2)).toBe("5 hours: 50% left");
 		expect(describeLimit({ label: "Extra", amount: { used: 3, unit: "usd" } }, 0)).toBe("Extra: 3 usd used");
+	});
+});
+
+describe("/accounts drain", () => {
+	const HOUR = 3_600_000;
+	const weekly = (hoursToReset: number, left = 0.5) => ({
+		label: "Claude 7 Day",
+		window: { label: "7 Day", durationMs: 168 * HOUR, resetsAt: Date.now() + hoursToReset * HOUR },
+		amount: { remainingFraction: left, unit: "percent" },
+	});
+	const report = (credentialId: number, ...limits: unknown[]) => ({ metadata: { credentialId }, limits });
+	const active = () => overrides["auth.accountPolicies"] as Array<{ account: { accountId: string }; priority: number; reservePct: number }> | undefined;
+
+	test("puts the account that resets soon first, without a reserve, only in memory", async () => {
+		const h = harness();
+		// The check at session start has nothing to do yet and must not block the command.
+		await h.fire("session_start");
+		h.reports.mockResolvedValue([report(1, weekly(100)), report(2, weekly(10))]);
+		expect(await h.run("accounts drain 24")).toContain("2. a@example.com (Personal) — Claude 7 Day: 50% left");
+		expect(active()).toEqual([
+			{
+				provider: "anthropic",
+				account: { email: "a@example.com", accountId: "acc2", orgId: "me" },
+				priority: 1,
+				reservePct: 0,
+				reclaimAbovePct: 5,
+			},
+		] as never);
+		expect(stored).toEqual({});
+		expect(await h.run("accounts list")).toContain("(Personal) (using up first)");
+		await h.run("accounts drain off");
+		expect(active()).toBeUndefined();
+	});
+
+	test("outranks the user's priorities, the soonest reset first", async () => {
+		const h = harness();
+		h.reports.mockResolvedValue([report(1, weekly(20)), report(2, weekly(10))]);
+		await h.run("accounts policy set 1 priority=7 reserve=30");
+		await h.run("accounts drain 1d");
+		const rank = Object.fromEntries(active()!.map(p => [p.account.accountId, [p.priority, p.reservePct]]));
+		expect(rank).toEqual({ acc1: [8, 0], acc2: [9, 0] });
+	});
+
+	test("policy commands show and save the user's own values while the rule is active", async () => {
+		const h = harness();
+		h.reports.mockResolvedValue([report(2, weekly(10))]);
+		await h.run("accounts drain 24");
+		await h.run("accounts policy set 2 priority=3");
+		expect(stored["auth.accountPolicies"]).toMatchObject([{ priority: 3 }]);
+		expect((stored["auth.accountPolicies"] as object[])[0]).not.toHaveProperty("reservePct");
+		expect(await h.run("accounts policy")).toContain("(Personal) — priority=3");
+		expect(active()).toMatchObject([{ priority: 4, reservePct: 0 }]);
+	});
+
+	test("a later session applies the saved rule before its first request; shutdown removes it", async () => {
+		await harness().run("accounts drain 24");
+		overrides = {};
+		const h = harness();
+		h.reports.mockResolvedValue([report(2, weekly(10))]);
+		await h.fire("before_agent_start");
+		expect(active()).toHaveLength(1);
+		await h.fire("session_shutdown");
+		expect(active()).toBeUndefined();
+	});
+
+	test("subagents and foreign runtime overrides are left alone", async () => {
+		await harness().run("accounts drain 24");
+		const foreign = [{ provider: "x", account: { email: "e" } }];
+		overrides = { "auth.accountPolicies": foreign };
+		const h = harness();
+		h.reports.mockResolvedValue([report(2, weekly(10))]);
+		expect(await h.run("accounts drain")).toContain("inactive");
+		await h.fire("session_shutdown");
+		expect(overrides["auth.accountPolicies"]).toBe(foreign);
+		overrides = {};
+		const sub = harness({ kind: "sub" });
+		sub.reports.mockResolvedValue([report(2, weekly(10))]);
+		await sub.fire("before_agent_start");
+		expect(active()).toBeUndefined();
+	});
+
+	test("ignores spent, short, single-model and already reset windows", () => {
+		const accounts = [{ position: 0, credentialId: 1, email: "a", active: false }];
+		const now = Date.now();
+		const found = (limit: object) => findDraining(accounts, () => [limit as never], 24, now).length;
+		expect(found(weekly(23))).toBe(1);
+		expect(found(weekly(25))).toBe(0);
+		expect(found(weekly(-1))).toBe(0);
+		expect(found(weekly(10, 0))).toBe(0);
+		expect(found({ ...weekly(10), scope: { tier: "fable" } })).toBe(0);
+		expect(found({ ...weekly(3), window: { label: "5 Hour", durationMs: 5 * HOUR, resetsAt: now + HOUR } })).toBe(0);
+	});
+
+	test("reads hours and days, and keeps the rule when project rules change", async () => {
+		expect(["24", "24h", "2d", "0", "31d", "-1", "x"].map(parseDrainHours)).toEqual([24, 24, 48, undefined, undefined, undefined, undefined]);
+		const h = harness();
+		await h.run("accounts drain 36h");
+		await h.run("accounts project allow 1");
+		expect(parseConfig(readFileSync(configFile, "utf8")).drainHours).toBe(36);
 	});
 });
 

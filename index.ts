@@ -80,7 +80,9 @@ interface AuthStorageLike {
 /** One provider quota window, e.g. "Claude 7 Day". */
 export interface UsageLimit {
 	label: string;
-	window?: { label: string; resetsAt?: number };
+	/** `tier` marks a limit that covers only one model family. */
+	scope?: { tier?: string };
+	window?: { label: string; durationMs?: number; resetsAt?: number };
 	amount: { used?: number; usedFraction?: number; remainingFraction?: number; unit: string };
 }
 
@@ -94,6 +96,9 @@ interface SettingHandle<T> {
 	get(scope: unknown): T;
 	set(scope: unknown, value: T): void;
 	setEntry(scope: unknown, key: string, value: unknown): void;
+	/** In-memory only; never written to config.yml. */
+	override(scope: unknown, value: T): void;
+	clearOverride(scope: unknown): void;
 	provenance(scope: unknown): string;
 }
 
@@ -120,6 +125,8 @@ export interface AccountsConfig {
 	projects: Record<string, ProjectRules>;
 	/** Pre-0.4 ceilings that could not be moved to omp settings yet. */
 	models: Record<string, LegacyCeiling>;
+	/** Use an account first once its long quota window resets within this many hours. */
+	drainHours?: number;
 }
 
 const MODULE_CONFIG_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "accounts.config.json");
@@ -167,7 +174,11 @@ export function parseConfig(text: string): AccountsConfig {
 			projects[dir] = parsed;
 		}
 	}
-	return { projects, models: parseLegacyCeilings(raw.models) };
+	const { drainHours } = raw;
+	if (drainHours !== undefined && !(typeof drainHours === "number" && drainHours > 0)) {
+		throw new Error('"drainHours" must be a positive number');
+	}
+	return { projects, models: parseLegacyCeilings(raw.models), drainHours };
 }
 
 export function readConfig(): AccountsConfig {
@@ -193,7 +204,7 @@ export function updateConfig(change: (config: AccountsConfig) => void): string |
 		config = { projects: {}, models: {} };
 	}
 	change(config);
-	const payload: Partial<AccountsConfig> = { projects: config.projects };
+	const payload: Partial<AccountsConfig> = { projects: config.projects, drainHours: config.drainHours };
 	if (Object.keys(config.models).length > 0) payload.models = config.models;
 	mkdirSync(path.dirname(file), { recursive: true });
 	const temporary = `${file}.tmp-${process.pid}`;
@@ -235,6 +246,14 @@ function authOf(ctx: Ctx): AuthStorageLike {
 	return ctx.modelRegistry.authStorage as unknown as AuthStorageLike;
 }
 
+async function usageReports(ctx: Ctx, provider: string): Promise<UsageReport[] | null | undefined> {
+	return authOf(ctx).usage?.reports({ provider, baseUrlResolver: id => ctx.modelRegistry.getProviderBaseUrl?.(id) });
+}
+
+function limitsFor(reports: UsageReport[], credentialId: number): UsageLimit[] {
+	return reports.find(report => report.metadata?.credentialId === credentialId)?.limits ?? [];
+}
+
 /** Command/status output: UI notification in interactive mode, stderr otherwise. */
 function say(ctx: Ctx, text: string, type: "info" | "warning" | "error" = "info"): void {
 	if (ctx.hasUI) {
@@ -274,10 +293,14 @@ function describeReset(resetsAt: number | undefined, now: number): string {
 	return `, resets in ${parts.filter(Boolean).join(" ")}`;
 }
 
+function fractionLeft({ amount }: UsageLimit): number | undefined {
+	return amount.remainingFraction ?? (amount.usedFraction === undefined ? undefined : 1 - amount.usedFraction);
+}
+
 /** One line per quota window, e.g. "Claude 7 Day: 91% left, resets in 4d 23h". */
 export function describeLimit(limit: UsageLimit, now: number): string {
-	const { used, usedFraction, remainingFraction, unit } = limit.amount;
-	const left = remainingFraction ?? (usedFraction === undefined ? undefined : 1 - usedFraction);
+	const { used, unit } = limit.amount;
+	const left = fractionLeft(limit);
 	const amount =
 		left !== undefined ? `${Math.round(Math.max(0, left) * 100)}% left` : used !== undefined ? `${used} ${unit} used` : "unknown";
 	const window = limit.window?.label;
@@ -404,6 +427,94 @@ function describePolicy(policy: AccountPolicy | undefined): string {
 	return parts.join(" ") || "no policy";
 }
 
+/** Selector naming `account` as precisely as omp can; undefined when omp would reject it. */
+function accountSelector(account: OAuthAccountSummary): AccountSelector | undefined {
+	const selector: AccountSelector = {};
+	for (const field of SELECTOR_FIELDS) {
+		if (account[field]) selector[field] = account[field];
+	}
+	return selector.email || selector.accountId || selector.projectId ? selector : undefined;
+}
+
+// ---------------------------------------------------------------------------
+// /accounts drain
+// ---------------------------------------------------------------------------
+
+const HOUR_MS = 3_600_000;
+
+/**
+ * Remaining % at which running sessions move to a draining account. Above zero,
+ * so sessions do not hop back to an account that is nearly out of 5-hour quota.
+ */
+const DRAIN_RECLAIM_PCT = 5;
+
+/** "24", "24h" or "2d" in hours; undefined when unreadable or out of range. */
+export function parseDrainHours(text: string): number | undefined {
+	const match = /^(\d+(?:\.\d+)?)([hd]?)$/i.exec(text);
+	if (!match) return undefined;
+	const hours = Number(match[1]) * (match[2]?.toLowerCase() === "d" ? 24 : 1);
+	return hours > 0 && hours <= 720 ? hours : undefined;
+}
+
+export interface Draining {
+	account: OAuthAccountSummary;
+	limit: UsageLimit;
+	resetsAt: number;
+}
+
+/**
+ * Accounts with unused quota in a window of a day or longer that resets within
+ * `hours`, soonest first. Shorter windows are always about to reset, and
+ * single-model ones say nothing about the account's other quota.
+ */
+export function findDraining(
+	accounts: OAuthAccountSummary[],
+	limitsOf: (credentialId: number) => UsageLimit[],
+	hours: number,
+	now: number,
+): Draining[] {
+	const draining: Draining[] = [];
+	for (const account of accounts) {
+		let soonest: Draining | undefined;
+		for (const limit of limitsOf(account.credentialId)) {
+			const { durationMs = 0, resetsAt = 0 } = limit.window ?? {};
+			if (limit.scope?.tier !== undefined || durationMs < 24 * HOUR_MS) continue;
+			if (resetsAt <= now || resetsAt - now > hours * HOUR_MS || !((fractionLeft(limit) ?? 0) > 0)) continue;
+			if (!soonest || resetsAt < soonest.resetsAt) soonest = { account, limit, resetsAt };
+		}
+		if (soonest) draining.push(soonest);
+	}
+	return draining.sort((a, b) => a.resetsAt - b.resetsAt);
+}
+
+/** `base` with the draining accounts ranked above all others of the provider and no reserve held back. */
+export function drainPolicies(
+	base: AccountPolicy[],
+	provider: string,
+	accounts: OAuthAccountSummary[],
+	draining: Draining[],
+): AccountPolicy[] {
+	const policies = [...base];
+	const top = Math.max(0, ...base.filter(p => p.provider === provider).map(p => p.priority ?? 0));
+	for (const [index, { account }] of draining.entries()) {
+		const existing = policies.findIndex(p => policyMatches(p, provider, account));
+		const selector = existing === -1 ? accountSelector(account) : policies[existing]!.account;
+		if (!selector) continue;
+		const policy: AccountPolicy = {
+			provider,
+			account: selector,
+			priority: top + draining.length - index,
+			reservePct: 0,
+			reclaimAbovePct: DRAIN_RECLAIM_PCT,
+		};
+		// omp rejects the whole list when one policy matches several accounts.
+		if (accounts.filter(a => policyMatches(policy, provider, a)).length > 1) continue;
+		if (existing === -1) policies.push(policy);
+		else policies[existing] = policy;
+	}
+	return policies;
+}
+
 // ---------------------------------------------------------------------------
 // /model-fallback
 // ---------------------------------------------------------------------------
@@ -494,6 +605,7 @@ const SUBCOMMANDS: SubcommandSpec[] = [
 	{ name: "unset", description: "Release the pin; omp picks the account again" },
 	{ name: "project", description: "Limit which accounts this directory may use", usage: "allow <n|email|accountId…> | clear [all] | status" },
 	{ name: "policy", description: "Steer omp's account choice (auth.accountPolicies)", usage: "set <account> [priority=N] [reserve=PCT] [reclaim=PCT] | unset <account> | status" },
+	{ name: "drain", description: "Use up accounts whose weekly quota resets soon", usage: "<hours> | off | status" },
 	{ name: "login", description: "Start OAuth login — pre-fills /login so you only press Enter", usage: "[provider]" },
 	{ name: "logout", description: "Remove a stored OAuth account from disk (interactive picker without args)", usage: "[n|email|accountId]" },
 	{ name: "help", description: "Show command reference" },
@@ -560,6 +672,14 @@ const POLICY_ACTIONS: SubcommandSpec[] = [
 	{ name: "set", description: "Change an account's policy", usage: "<account> [priority=N] [reserve=PCT] [reclaim=PCT]" },
 	{ name: "unset", description: "Remove an account's policy", usage: "<account>" },
 	{ name: "status", description: "Show policies for the current provider" },
+];
+
+const DRAIN_ACTIONS: SubcommandSpec[] = [
+	{ name: "12h", description: "Use accounts first that reset within 12 hours" },
+	{ name: "24h", description: "Use accounts first that reset within a day" },
+	{ name: "2d", description: "Use accounts first that reset within two days" },
+	{ name: "off", description: "Stop preferring accounts that reset soon" },
+	{ name: "status", description: "Show the rule and the accounts it applies to now" },
 ];
 
 /**
@@ -665,6 +785,8 @@ export default function accountsExtension(pi: ExtensionAPI) {
 				}));
 		} else if ((sub === "set" || sub === "logout") && !rest.includes(" ")) {
 			items = accountItems(`${sub} `, rest);
+		} else if (sub === "drain") {
+			items = subcommandItems(DRAIN_ACTIONS, rest, "drain ");
 		} else if (sub === "project" || sub === "policy") {
 			const actionEnd = rest.indexOf(" ");
 			if (actionEnd === -1) {
@@ -940,13 +1062,10 @@ export default function accountsExtension(pi: ExtensionAPI) {
 			say(ctx, parsed.error, "warning");
 			return;
 		}
-		const identity: AccountSelector = {};
-		for (const field of SELECTOR_FIELDS) {
-			if (account[field]) identity[field] = account[field];
-		}
-		const policy: AccountPolicy = { ...(existing ?? { provider, account: identity }), ...parsed.fields };
+		const identity = accountSelector(account);
+		const policy: AccountPolicy = { ...(existing ?? { provider, account: identity ?? {} }), ...parsed.fields };
 		let problem = policyError(policy, defaultReserve);
-		if (!identity.email && !identity.accountId && !identity.projectId) {
+		if (!identity) {
 			problem = "omp knows no email, account id or project id for this account, so a policy cannot name it.";
 		} else if (accounts.filter(a => policyMatches(policy, provider, a)).length > 1) {
 			problem = "This policy would match several stored accounts; make auth.accountPolicies more specific by hand.";
@@ -960,6 +1079,129 @@ export default function accountsExtension(pi: ExtensionAPI) {
 		handle.set(scope, existing ? policies.map(p => (p === existing ? policy : p)) : [...policies, policy]);
 		await flushSettings();
 		say(ctx, `Policy for ${accountLabel(account)}: ${describePolicy(policy)}.`);
+	}
+
+	// -- drain -----------------------------------------------------------------------
+	// The rule only adjusts omp's account policies, as an in-memory override of this
+	// process: omp still chooses, and config.yml keeps the user's own policies.
+
+	const policies = () => setting<AccountPolicy[]>("auth.accountPolicies");
+	let drainHours: number | undefined;
+	let drainOverride = false;
+	/** Accounts drained now, per provider. */
+	let draining = new Map<string, Draining[]>();
+	let reportsByProvider = new Map<string, UsageReport[]>();
+	let drainCheckedAt = 0;
+	let drainCheck: Promise<void> | undefined;
+
+	function clearDrain(): void {
+		if (drainOverride) policies().clearOverride(pi.pi.settings);
+		drainOverride = false;
+	}
+
+	/** Recompute the override from the last usage reports. */
+	function applyDrain(ctx: Ctx): void {
+		clearDrain();
+		const before = draining;
+		draining = new Map();
+		if (drainHours === undefined) return;
+		const scope = pi.pi.settings;
+		// Someone else's runtime override cannot be restored after ours, so leave it alone.
+		if (policies().provenance(scope) === "runtime") return;
+		const auth = authOf(ctx);
+		const sessionId = ctx.sessionManager.getSessionId();
+		let next = policies().get(scope);
+		for (const [provider, reports] of reportsByProvider) {
+			const accounts = auth.oauth.accounts(provider, sessionId);
+			const found = findDraining(accounts, id => limitsFor(reports, id), drainHours, Date.now());
+			if (found.length === 0) continue;
+			draining.set(provider, found);
+			next = drainPolicies(next, provider, accounts, found);
+		}
+		if (draining.size === 0) return;
+		policies().override(scope, next);
+		drainOverride = true;
+		for (const [provider, found] of draining) {
+			const ids = (list: Draining[] = []) => list.map(entry => entry.account.credentialId).join();
+			if (ids(found) !== ids(before.get(provider))) say(ctx, `Using up first on ${provider}:\n${drainLines(found).join("\n")}`);
+		}
+	}
+
+	function drainLines(found: Draining[]): string[] {
+		return found.map(({ account, limit }) => `- ${numberedLabel(account)} — ${describeLimit(limit, Date.now())}`);
+	}
+
+	/** Re-read the rule and quota, at most once a minute unless forced. Main session only: subagents share its accounts. */
+	function refreshDrain(ctx: Ctx, force = false): Promise<void> {
+		if (ctx.agent?.kind === "sub") return Promise.resolve();
+		if (drainCheck) return force ? drainCheck.then(() => refreshDrain(ctx, true)) : drainCheck;
+		if (!force && Date.now() - drainCheckedAt < 60_000) return Promise.resolve();
+		drainCheckedAt = Date.now();
+		const check = (async () => {
+			try {
+				drainHours = readConfig().drainHours;
+				if (drainHours !== undefined) {
+					const auth = authOf(ctx);
+					const sessionId = ctx.sessionManager.getSessionId();
+					const providers = providersWithStoredAccounts(ctx, auth).filter(p => auth.oauth.accounts(p, sessionId).length > 1);
+					const results = await Promise.allSettled(providers.map(provider => usageReports(ctx, provider)));
+					// A failed lookup keeps the previous report: its reset times are still right.
+					const next = new Map<string, UsageReport[]>();
+					for (const [index, provider] of providers.entries()) {
+						const result = results[index]!;
+						const reports = (result.status === "fulfilled" && result.value) || reportsByProvider.get(provider);
+						if (reports) next.set(provider, reports);
+					}
+					reportsByProvider = next;
+				}
+				applyDrain(ctx);
+			} catch (error) {
+				say(ctx, `Drain rule not updated: ${errorText(error)}`, "error");
+			}
+		})();
+		// Cleared from outside: the check may finish before this assignment.
+		drainCheck = check.then(() => void (drainCheck = undefined));
+		return drainCheck;
+	}
+
+	/** Run a command that reads or edits account policies against the user's own ones. */
+	async function withUserPolicies(ctx: Ctx, command: () => Promise<void>): Promise<void> {
+		clearDrain();
+		try {
+			await command();
+		} finally {
+			applyDrain(ctx);
+		}
+	}
+
+	async function handleDrain(ctx: Ctx, argument: string): Promise<void> {
+		const action = argument.toLowerCase() || "status";
+		if (action !== "status") {
+			const hours = action === "off" ? undefined : parseDrainHours(action);
+			if (action !== "off" && hours === undefined) {
+				say(ctx, "Usage: /accounts drain <hours, e.g. 24 or 2d; at most 30d> | off | status", "warning");
+				return;
+			}
+			const backup = updateConfig(config => void (config.drainHours = hours));
+			if (backup) say(ctx, `The config file was malformed; its old content is in ${backup}.`, "warning");
+		}
+		await refreshDrain(ctx, true);
+		if (drainHours === undefined) {
+			say(ctx, "Drain rule: off. Turn it on with /accounts drain <hours>.");
+			return;
+		}
+		if (!drainOverride && policies().provenance(pi.pi.settings) === "runtime") {
+			say(ctx, "Drain rule is on but inactive: something else overrides auth.accountPolicies in this session.", "warning");
+			return;
+		}
+		const lines = [
+			`Drain rule: accounts whose weekly or longer quota resets within ${drainHours}h are used first, with no reserve.`,
+			"Accounts pinned with /accounts set stay where they are.",
+			"",
+		];
+		if (draining.size === 0) lines.push("No account qualifies now.");
+		for (const [provider, found] of draining) lines.push(`${provider}:`, ...drainLines(found));
+		say(ctx, lines.join("\n"));
 	}
 
 	// -- model fallback --------------------------------------------------------------
@@ -1134,6 +1376,7 @@ export default function accountsExtension(pi: ExtensionAPI) {
 		} catch (error) {
 			say(ctx, `Could not move quota ceilings to omp settings: ${errorText(error)}`, "error");
 		}
+		void refreshDrain(ctx);
 	});
 	pi.on("session_switch", async (_event, ctx) => onSession(ctx));
 	pi.on("session_branch", async (_event, ctx) => onSession(ctx));
@@ -1142,16 +1385,22 @@ export default function accountsExtension(pi: ExtensionAPI) {
 	pi.on("before_agent_start", async (_event, ctx) => {
 		if (ctx.agent?.kind !== "sub") mainCwd = ctx.cwd;
 		enforceProjectRules(ctx);
+		// Do not hold the prompt for a slow usage endpoint; a late result applies to the next request.
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		await Promise.race([refreshDrain(ctx), new Promise<void>(resolve => (timer = setTimeout(resolve, 3000)))]);
+		clearTimeout(timer);
 	});
 
 	pi.on("turn_start", async (_event, ctx) => {
 		detectAccountSwitch(ctx);
+		void refreshDrain(ctx);
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {
 		const { sessions } = authOf(ctx);
 		for (const { provider, sessionId, lease } of held.values()) sessions.unrestrict(provider, sessionId, lease);
 		held.clear();
+		clearDrain();
 	});
 
 	pi.on("credential_disabled", async (event, ctx) => {
@@ -1170,13 +1419,13 @@ export default function accountsExtension(pi: ExtensionAPI) {
 				baseUrl: model?.baseUrl,
 				sessionId: ctx.sessionManager.getSessionId(),
 			}),
-			auth.usage?.reports({ provider, baseUrlResolver: id => ctx.modelRegistry.getProviderBaseUrl?.(id) }),
+			usageReports(ctx, provider),
 		]);
 		const accounts = health.status === "fulfilled" ? health.value.accounts : [];
-		const limits = (reports.status === "fulfilled" && reports.value) || [];
+		const found = (reports.status === "fulfilled" && reports.value) || [];
 		return credentialId => ({
 			health: accounts.find(a => a.credentialId === credentialId),
-			limits: limits.find(report => report.metadata?.credentialId === credentialId)?.limits ?? [],
+			limits: limitsFor(found, credentialId),
 		});
 	}
 
@@ -1219,13 +1468,14 @@ export default function accountsExtension(pi: ExtensionAPI) {
 		const accounts = auth.oauth.accounts(provider, sessionId);
 		if (accounts.length === 0) return [missingAccountsText(ctx, provider)];
 		const usage = await usageByCredential(ctx, provider);
+		const drained = new Set(draining.get(provider)?.map(entry => entry.account.credentialId));
 		return [
 			`OAuth accounts for ${provider}:`,
 			...accounts.flatMap(a => {
 				const blocked = auth.sessions.permits(provider, sessionId, a.credentialId) ? "" : " (not allowed here)";
 				const quota = usage(a.credentialId);
 				return [
-					`${numberedLabel(a)}${a.active ? " (active)" : ""}${blocked}${describeHealth(quota)}`,
+					`${numberedLabel(a)}${a.active ? " (active)" : ""}${blocked}${drained.has(a.credentialId) ? " (using up first)" : ""}${describeHealth(quota)}`,
 					...quota.limits.map(limit => `   ${describeLimit(limit, Date.now())}`),
 				];
 			}),
@@ -1351,7 +1601,9 @@ export default function accountsExtension(pi: ExtensionAPI) {
 			case "project":
 				return handleProject(ctx, rest);
 			case "policy":
-				return handlePolicy(ctx, rest);
+				return withUserPolicies(ctx, () => handlePolicy(ctx, rest));
+			case "drain":
+				return handleDrain(ctx, argument);
 			case "login":
 				return handleLogin(ctx, argument);
 			case "help":
@@ -1391,6 +1643,6 @@ export default function accountsExtension(pi: ExtensionAPI) {
 		description: "Fallback models for low quota",
 		getArgumentCompletions: completeModelFallback,
 		getInlineHint: buildSubcommandInlineHint(MODEL_FALLBACK_SUBCOMMANDS),
-		handler: (args, ctx) => run(ctx, () => handleModelFallback(ctx, args.trim().split(/\s+/).filter(Boolean))),
+		handler: (args, ctx) => run(ctx, () => withUserPolicies(ctx, () => handleModelFallback(ctx, args.trim().split(/\s+/).filter(Boolean)))),
 	});
 }
