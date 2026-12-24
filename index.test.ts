@@ -36,6 +36,7 @@ const {
 	default: accountsExtension,
 	accountLabel,
 	buildSubcommandInlineHint,
+	describeLimit,
 	effectiveRules,
 	mainCwdFromSessionFile,
 	parseConfig,
@@ -105,6 +106,15 @@ function harness(options: { cwd?: string; kind?: "main" | "sub"; sessionFile?: s
 		},
 	};
 	const removeById = mock(async () => true);
+	const reports = mock(async () => [
+		{
+			metadata: { credentialId: 2 },
+			limits: [
+				{ label: "Claude 5 Hour", window: { label: "5 Hour" }, amount: { usedFraction: 0.1, unit: "percent" } },
+				{ label: "Claude 7 Day", window: { label: "7 Day" }, amount: { usedFraction: 0.7, unit: "percent" } },
+			],
+		},
+	]);
 	const authStorage = {
 		oauth: { accounts: (provider: string) => (provider === "anthropic" ? accounts : []) },
 		sessions,
@@ -121,7 +131,7 @@ function harness(options: { cwd?: string; kind?: "main" | "sub"; sessionFile?: s
 			snapshot: () => ({ credentials: accounts.map(a => ({ id: a.credentialId, provider: "anthropic", identityKey: keys.get(a.credentialId)! })) }),
 		},
 		keys: { describe: () => "stored key" },
-		usage: { providerFor: () => ({}) },
+		usage: { providerFor: () => ({}), reports },
 	};
 	const models = ["opus", "sonnet"].map(id => ({ provider: "anthropic", id, baseUrl: undefined }));
 	const setModel = mock(async () => true);
@@ -151,6 +161,7 @@ function harness(options: { cwd?: string; kind?: "main" | "sub"; sessionFile?: s
 		output,
 		sessions,
 		removeById,
+		reports,
 		setModel,
 		ctx,
 		fire: (name: string) => hooks[name]!({}, ctx),
@@ -410,6 +421,37 @@ describe("/model-fallback", () => {
 		writeFileSync(configFile, JSON.stringify({ models: { opus: { maxUsedFraction: 0.8, fallback: "sonnet" } } }));
 		await harness().fire("session_start");
 		expect(stored).toEqual({ "retry.fallbackChains": { "anthropic/opus": ["x/y"] }, "retry.usageReservePct": 5 });
+	});
+});
+
+describe("quota in /accounts list", () => {
+	test("shows every window under its own account, and the summary where there is no report", async () => {
+		const lines = (await harness().run("accounts list")).split("\n");
+		expect(lines.slice(1)).toEqual([
+			"1. a@example.com (Team) (active) — 20% left",
+			"2. a@example.com (Personal)",
+			"   Claude 5 Hour: 90% left",
+			"   Claude 7 Day: 30% left",
+		]);
+	});
+
+	test("still lists accounts when the usage lookup fails", async () => {
+		const h = harness();
+		h.reports.mockRejectedValue(new Error("offline"));
+		expect(await h.run("accounts list")).toContain("2. a@example.com (Personal) — 90% left");
+	});
+
+	test("formats resets, unlabelled windows and spend without a limit", () => {
+		const minute = 60_000;
+		const limit = (label: string, window: string, resetsAt?: number) => ({
+			label,
+			window: { label: window, resetsAt },
+			amount: { remainingFraction: 0.5, unit: "percent" },
+		});
+		expect(describeLimit(limit("7 days", "7 days", (4 * 1440 + 23 * 60) * minute), 0)).toBe("7 days: 50% left, resets in 4d 23h");
+		expect(describeLimit(limit("AI Credits", "Monthly", 125 * minute), 0)).toBe("AI Credits (Monthly): 50% left, resets in 2h 5m");
+		expect(describeLimit(limit("5 hours", "5 hours", 1), 2)).toBe("5 hours: 50% left");
+		expect(describeLimit({ label: "Extra", amount: { used: 3, unit: "usd" } }, 0)).toBe("Extra: 3 usd used");
 	});
 });
 

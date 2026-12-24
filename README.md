@@ -46,6 +46,8 @@ omp plugin link /path/to/omp-accounts
 /model-fallback status
 ```
 
+`/accounts list` shows every quota window the provider reports for each account, with the time to its reset. Which windows exist depends on the provider and plan: Claude and ChatGPT Plus have 5-hour and weekly ones, for example.
+
 `<account>` is the number from `/accounts list`, an email, or an account id. Commands act on the current model's provider.
 
 ### Accounts per project

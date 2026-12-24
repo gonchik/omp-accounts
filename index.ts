@@ -70,7 +70,23 @@ interface AuthStorageLike {
 	};
 	usage?: {
 		providerFor?(provider: string): unknown;
+		reports(options: {
+			provider: string;
+			baseUrlResolver?: (provider: string) => string | undefined;
+		}): Promise<UsageReport[] | null>;
 	};
+}
+
+/** One provider quota window, e.g. "Claude 7 Day". */
+export interface UsageLimit {
+	label: string;
+	window?: { label: string; resetsAt?: number };
+	amount: { used?: number; usedFraction?: number; remainingFraction?: number; unit: string };
+}
+
+interface UsageReport {
+	limits: UsageLimit[];
+	metadata?: { credentialId?: unknown };
 }
 
 /** The part of an omp settings-registry handle we use. */
@@ -249,12 +265,38 @@ function numberedLabel(account: OAuthAccountSummary): string {
 	return `${account.position + 1}. ${accountLabel(account)}`;
 }
 
-function describeUsage(usage: ModelUsageAccountHealth | undefined): string {
-	if (!usage || usage.state === "unknown") return "";
-	if (usage.remainingFraction === undefined) return ` — ${usage.state}`;
-	const reserve = usage.state === "reserve" ? ", in reserve" : "";
-	const resets = usage.resetsAt ? `, resets ${new Date(usage.resetsAt).toLocaleTimeString()}` : "";
-	return ` — ${Math.round(usage.remainingFraction * 100)}% remaining${reserve}${resets}`;
+function describeReset(resetsAt: number | undefined, now: number): string {
+	if (resetsAt === undefined || resetsAt <= now) return "";
+	const minutes = Math.ceil((resetsAt - now) / 60_000);
+	const days = Math.floor(minutes / 1440);
+	const hours = Math.floor((minutes % 1440) / 60);
+	const parts = days > 0 ? [`${days}d`, hours && `${hours}h`] : [hours && `${hours}h`, minutes % 60 && `${minutes % 60}m`];
+	return `, resets in ${parts.filter(Boolean).join(" ")}`;
+}
+
+/** One line per quota window, e.g. "Claude 7 Day: 91% left, resets in 4d 23h". */
+export function describeLimit(limit: UsageLimit, now: number): string {
+	const { used, usedFraction, remainingFraction, unit } = limit.amount;
+	const left = remainingFraction ?? (usedFraction === undefined ? undefined : 1 - usedFraction);
+	const amount =
+		left !== undefined ? `${Math.round(Math.max(0, left) * 100)}% left` : used !== undefined ? `${used} ${unit} used` : "unknown";
+	const window = limit.window?.label;
+	const label = window && !limit.label.toLowerCase().includes(window.toLowerCase()) ? `${limit.label} (${window})` : limit.label;
+	return `${label}: ${amount}${describeReset(limit.window?.resetsAt, now)}`;
+}
+
+interface AccountUsage {
+	health?: ModelUsageAccountHealth;
+	limits: UsageLimit[];
+}
+
+/** Account state for the list; the percentage only when no window lines will show it. */
+function describeHealth({ health, limits }: AccountUsage): string {
+	if (!health || health.state === "unknown") return "";
+	const state = health.state === "reserve" ? "in reserve" : health.state;
+	if (health.remainingFraction === undefined || limits.length > 0) return health.state === "healthy" ? "" : ` — ${state}`;
+	const reserve = health.state === "reserve" ? `, ${state}` : "";
+	return ` — ${Math.round(health.remainingFraction * 100)}% left${reserve}${describeReset(health.resetsAt, Date.now())}`;
 }
 
 /** credential id -> omp identity key, for one provider. */
@@ -1118,19 +1160,24 @@ export default function accountsExtension(pi: ExtensionAPI) {
 
 	// -- /accounts -----------------------------------------------------------------------
 
-	async function usageByCredential(ctx: Ctx, provider: string): Promise<Map<number, ModelUsageAccountHealth>> {
+	/** Quota per credential id. A failed lookup is left out: the accounts are still worth showing. */
+	async function usageByCredential(ctx: Ctx, provider: string): Promise<(credentialId: number) => AccountUsage> {
+		const auth = authOf(ctx);
 		const model = ctx.model?.provider === provider ? ctx.model : undefined;
-		try {
-			const health = await authOf(ctx).health.model(provider, {
+		const [health, reports] = await Promise.allSettled([
+			auth.health.model(provider, {
 				modelId: model?.id,
 				baseUrl: model?.baseUrl,
 				sessionId: ctx.sessionManager.getSessionId(),
-			});
-			return new Map(health.accounts.map(a => [a.credentialId, a]));
-		} catch {
-			// Quota is a decoration on the list; the accounts are still worth showing.
-			return new Map();
-		}
+			}),
+			auth.usage?.reports({ provider, baseUrlResolver: id => ctx.modelRegistry.getProviderBaseUrl?.(id) }),
+		]);
+		const accounts = health.status === "fulfilled" ? health.value.accounts : [];
+		const limits = (reports.status === "fulfilled" && reports.value) || [];
+		return credentialId => ({
+			health: accounts.find(a => a.credentialId === credentialId),
+			limits: limits.find(report => report.metadata?.credentialId === credentialId)?.limits ?? [],
+		});
 	}
 
 	async function pickAccount(
@@ -1149,10 +1196,14 @@ export default function accountsExtension(pi: ExtensionAPI) {
 		const usage = await usageByCredential(ctx, ctx.model!.provider);
 		const picked = await ctx.ui.select(
 			title,
-			accounts.map(a => ({
-				label: numberedLabel(a),
-				description: `${a.active ? "active" : "inactive"}${describeUsage(usage.get(a.credentialId))}`,
-			})),
+			accounts.map(a => {
+				const quota = usage(a.credentialId);
+				const state = `${a.active ? "active" : "inactive"}${describeHealth(quota)}`;
+				return {
+					label: numberedLabel(a),
+					description: [state, ...quota.limits.map(limit => describeLimit(limit, Date.now()))].join(" · "),
+				};
+			}),
 		);
 		return picked ? accounts.find(a => numberedLabel(a) === picked) : undefined;
 	}
@@ -1170,9 +1221,13 @@ export default function accountsExtension(pi: ExtensionAPI) {
 		const usage = await usageByCredential(ctx, provider);
 		return [
 			`OAuth accounts for ${provider}:`,
-			...accounts.map(a => {
+			...accounts.flatMap(a => {
 				const blocked = auth.sessions.permits(provider, sessionId, a.credentialId) ? "" : " (not allowed here)";
-				return `${numberedLabel(a)}${a.active ? " (active)" : ""}${blocked}${describeUsage(usage.get(a.credentialId))}`;
+				const quota = usage(a.credentialId);
+				return [
+					`${numberedLabel(a)}${a.active ? " (active)" : ""}${blocked}${describeHealth(quota)}`,
+					...quota.limits.map(limit => `   ${describeLimit(limit, Date.now())}`),
+				];
 			}),
 		];
 	}
@@ -1182,9 +1237,8 @@ export default function accountsExtension(pi: ExtensionAPI) {
 		const loggedIn = providersWithStoredAccounts(ctx, auth);
 		const current = ctx.model?.provider;
 		if (query.toLowerCase() === "all") {
-			const blocks: string[] = [];
-			for (const provider of loggedIn) blocks.push((await providerLines(ctx, provider)).join("\n"));
-			say(ctx, blocks.join("\n\n") || "No stored OAuth accounts. Use /login to add one.");
+			const blocks = await Promise.all(loggedIn.map(provider => providerLines(ctx, provider)));
+			say(ctx, blocks.map(lines => lines.join("\n")).join("\n\n") || "No stored OAuth accounts. Use /login to add one.");
 			return;
 		}
 		const provider = query || current;

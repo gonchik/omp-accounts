@@ -1,6 +1,6 @@
 {
   "name": "omp-accounts",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "type": "module",
   "description": "Multi-OAuth-account management for omp: list, pin, per-project accounts, account policies, model fallback",
   "main": "./index.ts",
