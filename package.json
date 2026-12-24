@@ -1,8 +1,8 @@
 {
   "name": "omp-accounts",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "type": "module",
-  "description": "Multi-OAuth-account management for omp: list, pin, rotation policies (default|smart), per-model ceilings",
+  "description": "Multi-OAuth-account management for omp: list, pin, per-project accounts, account policies, model fallback",
   "main": "./index.ts",
   "omp": {
     "extensions": [
@@ -18,7 +18,6 @@
     "oh-my-pi",
     "oauth",
     "accounts",
-    "rotation",
     "quota"
   ],
   "author": "alex-mextner",

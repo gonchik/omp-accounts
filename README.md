@@ -1,21 +1,10 @@
 # omp-accounts
 
-Multi-OAuth-account management for [Oh My Pi](https://github.com/can1357/oh-my-pi): several OAuth accounts of the same provider with listing, pinning, quota-aware rotation, and per-model quota ceilings.
+Multi-OAuth-account management for [Oh My Pi](https://github.com/can1357/oh-my-pi): list and pin accounts, limit which accounts a project may use, and set fallback models for low quota.
 
-**CLI-first workflow:** use `/accounts` subcommands for everything. `accounts.config.json` is storage only — you rarely edit it by hand.
+omp picks the account for every request. This extension never rotates accounts itself; its commands steer omp's choice.
 
-## What it does
-
-- `/accounts list` — current provider expanded; other logged-in providers summarized
-- `/accounts list all` — every provider with stored OAuth accounts
-- `/accounts set` / `unset` — pin one account to the session, or hand control back to omp
-- `/accounts rotation smart` — each turn, pin the account with the most remaining quota (10% hysteresis margin)
-- `/accounts rotation default` — built-in omp quota-aware rotation (no extension pinning)
-- `/model-fallback set|unset|status` — per-model quota ceilings with automatic fallback model switching
-- `/accounts ceiling` — alias for `/model-fallback`
-- Account-switch notifications when omp's native rotation changes the account underneath you
-
-Requires **omp >= 18.3.0** (needs the namespaced `AuthStorage` facade — `.oauth`/`.sessions`/`.health`/`.credentials`/`.keys`).
+Requires omp with `sessions.restrict` and the settings registry. Tested on **omp 19.8.14**.
 
 ## Installation
 
@@ -35,81 +24,85 @@ omp plugin link /path/to/omp-accounts
 ## Commands
 
 ```
-/accounts                          same as /accounts list
-/accounts list [provider|all]      accounts with (active) marker and quota
-/accounts set <n|email|accountId>  pin an account to this session
-/accounts unset                    release the pin; built-in omp rotation resumes
-/accounts rotation default|smart|status   rotation policy (persisted)
-/model-fallback                    show ceilings + live quota status
-/model-fallback set <model> <percent> [fallback]
+/accounts                                  same as /accounts list
+/accounts list [provider|all]              accounts with quota and the active one
+/accounts set <account>                    pin an account to this session
+/accounts unset                            release the pin
+
+/accounts project allow <account…>         use only these accounts in this directory
+/accounts project clear [all]              remove the rule for the current provider, or all
+/accounts project status                   rules in effect here
+
+/accounts policy set <account> [priority=N] [reserve=PCT] [reclaim=PCT]
+/accounts policy unset <account>
+/accounts policy status
+
+/accounts login [provider]                 pre-fills /login in the editor
+/accounts logout [account]                 remove a stored account
+
+/model-fallback set <model> <fallback> [more…]
 /model-fallback unset <model>
-/accounts ceiling                    alias for /model-fallback
-/accounts login [provider]         pre-fills /login in the editor
-/accounts logout [n|email|accountId] remove a stored OAuth account
-/accounts help
+/model-fallback reserve <percent>
+/model-fallback status
 ```
 
-Deprecated aliases: `rotation on` → `smart`, `rotation off` → `default` (warning shown).
+`<account>` is the number from `/accounts list`, an email, or an account id. Commands act on the current model's provider.
 
-### Rotation policies
-
-**smart** (default on fresh install) — extension pins max-remaining account each turn:
+### Accounts per project
 
 ```
-Turn1: A(80%) → pin A
-Turn2: B(90%) → stay A  (within 10% margin)
-Turn3: B(95%) → pin B
+cd ~/work/corp
+/accounts project allow 1
 ```
 
-**default** — omp's built-in ranker handles rotation; extension does not pin.
+The rule covers that directory and everything below it; the nearest directory with a rule for the provider wins. Subagents follow the main session's directory. If no allowed account can serve a request, it fails: other accounts and API keys of that provider are not used. Providers without a rule are unaffected.
 
-### Model fallback (ceilings)
+This is a routing rule, not a security boundary:
+
+- It covers agent sessions and their subagents. Helper requests that omp sends under a different session id are not covered.
+- If the config file is malformed, rules are not applied and an error is shown.
+- With `--no-session`, isolated subagents running in worker threads (nine or more at once) cannot find the project directory.
+
+### Account policies
+
+Policies are stored in omp's `auth.accountPolicies`:
+
+- `priority`: higher is used first among healthy accounts
+- `reserve`: remaining quota percentage omp avoids spending on this account
+- `reclaim`: running sessions return to this account once it has this much quota left
+
+A manual pin (`/accounts set`) is not moved by policies.
+
+### Model fallback
 
 ```
-/model-fallback set claude-opus-4-6 90 anthropic/claude-sonnet-4-6
+/model-fallback set anthropic/claude-opus-4-6 anthropic/claude-sonnet-4-6
+/model-fallback reserve 15
 ```
 
-When the active account passes 90% used on that model, omp switches to the fallback automatically.
+This writes omp's `retry.fallbackChains` and `retry.usageReservePct`, and turns on `retry.usageAwareFallback`. omp tries your other accounts of the provider first, then the fallback models, and returns to the primary model after its cooldown. The reserve is one threshold for all models.
 
-`/accounts ceiling …` is an alias with the same grammar.
+By default omp asks before switching at the reserve. To switch without asking: `omp config set retry.usageReservePolicy auto`.
 
-**Not the same as:**
-- `/accounts rotation` — picks which **OAuth account** to use (quota-aware pin), not which model
-- omp `/model` hub — **reactive** model switching when a request fails or hits limits; `/model-fallback` is **proactive** (switches before hard limits)
+## Upgrading from 0.3
 
-## Tab completion
-
-- Subcommands with use-case descriptions and ghost-hints
-- `/accounts rotation ` → `default`, `smart`, `status`
-- `/accounts list ` → logged-in providers + `all`
-- `/model-fallback set ` (and `/accounts ceiling set `) → models, then percent presets 80/85/90/95
-- Workaround for omp TUI trailing-space autocomplete gap (see `index.ts` comment citing `packages/tui/src/components/editor.ts`)
+- `/accounts rotation` and smart rotation are gone. Use `/accounts policy` to prefer an account.
+- `/accounts auto` is gone; use `/accounts unset`. `/accounts ceiling` is gone; use `/model-fallback`.
+- Ceilings with a fallback move to omp settings at the first start. The strictest one sets the shared reserve, unless you already set `retry.usageReservePct`.
 
 ## Configuration
 
-File: `<agent dir>/accounts.config.json` (`$PI_CODING_AGENT_DIR` or `~/.omp/agent`).
-
-- **Fresh install** (no file): `rotationPolicy` defaults to **smart**
-- **Upgrade** (file exists): existing behavior preserved (`rotation: true` → smart, `rotation: false` → default)
+Project rules are in `<agent dir>/accounts.config.json` (`$PI_CODING_AGENT_DIR` or `~/.omp/agent`). Values are omp identity keys, as listed by `omp usage accounts`:
 
 ```json
 {
-  "rotationPolicy": "smart",
-  "reserveFraction": 0.1,
-  "rotationMargin": 0.1,
-  "models": {
-    "claude-opus-4-6": { "maxUsedFraction": 0.9, "fallback": "anthropic/claude-sonnet-4-6" }
+  "projects": {
+    "/Users/me/work/corp": { "anthropic": ["email:me@corp.com|org:1234"] }
   }
 }
 ```
 
-Prefer `/accounts rotation` and `/model-fallback set` over hand-editing the file.
-
-## Identity labels
-
-Best-effort readable labels: `email` → meaningful `orgName` → `accountId` → credential id.
-
-Providers like **kimi-code** often omit `email` in `AuthStorage.oauth.accounts` / JWT claims — the extension shows whatever the omp API surfaces (`accountId`, etc.). See `packages/ai/src/auth-storage.ts` (`OAuthAccountSummary`).
+Everything else is in omp's `config.yml`.
 
 ## License
 

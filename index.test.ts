@@ -1,404 +1,429 @@
-import { describe, expect, mock, test } from "bun:test";
-import accountsExtension, {
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+// The registry subpath only exists inside omp; this mirrors the handle methods the extension uses.
+const DEFAULTS: Record<string, unknown> = {
+	"auth.accountPolicies": [],
+	"retry.fallbackChains": {},
+	"retry.usageAwareFallback": false,
+	"retry.usageReservePct": 10,
+	"retry.usageReservePolicy": "confirm",
+	"retry.modelFallback": true,
+};
+let stored: Record<string, unknown> = {};
+const flush = mock(async () => {});
+mock.module("@oh-my-pi/pi-coding-agent/config/registry", () => ({
+	lookup: (id: string) =>
+		id in DEFAULTS
+			? {
+					get: () => stored[id] ?? DEFAULTS[id],
+					set: (_scope: unknown, value: unknown) => void (stored[id] = value),
+					setEntry: (_scope: unknown, key: string, value: unknown) => {
+						const next = { ...(stored[id] as Record<string, unknown> | undefined) };
+						if (value === undefined) delete next[key];
+						else next[key] = value;
+						stored[id] = next;
+					},
+					provenance: () => (id in stored ? "global" : "default"),
+				}
+			: undefined,
+}));
+
+// Static imports are hoisted above mock.module(), and the mocked module does not exist outside omp.
+const {
+	default: accountsExtension,
 	accountLabel,
-	decideRotation,
-	normalizeRotationPolicy,
-	parseModelFallbackCommand,
-	mergeModelFallbackRule,
-	formatCommandUsageError,
-	type ModelFallbackSetParse,
-	parseRotationMode,
 	buildSubcommandInlineHint,
-	accountsInlineHint,
-	type OAuthAccountSummary,
-} from "./index.ts";
+	effectiveRules,
+	mainCwdFromSessionFile,
+	parseConfig,
+	parseModelFallbackCommand,
+	parsePolicyFields,
+	policyError,
+	updateConfig,
+} = await import("./index.ts");
 
-describe("normalizeRotationPolicy", () => {
-	test("fresh install defaults to smart", () => {
-		expect(normalizeRotationPolicy({}, false)).toBe("smart");
-	});
+let root: string;
+let project: string;
+let configFile: string;
+const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 
-	test("existing file without policy field defaults to default (legacy off)", () => {
-		expect(normalizeRotationPolicy({}, true)).toBe("default");
-	});
-
-	test("rotationPolicy smart wins", () => {
-		expect(normalizeRotationPolicy({ rotationPolicy: "smart" }, true)).toBe("smart");
-	});
-
-	test("rotationPolicy default wins", () => {
-		expect(normalizeRotationPolicy({ rotationPolicy: "default" }, true)).toBe("default");
-	});
-
-	test("migrates rotation true to smart", () => {
-		expect(normalizeRotationPolicy({ rotation: true }, true)).toBe("smart");
-	});
-
-	test("migrates rotation false to default", () => {
-		expect(normalizeRotationPolicy({ rotation: false }, true)).toBe("default");
-	});
-
-	test("rotationPolicy overrides legacy rotation boolean", () => {
-		expect(normalizeRotationPolicy({ rotationPolicy: "default", rotation: true }, true)).toBe("default");
-	});
+beforeEach(() => {
+	root = realpathSync(mkdtempSync(path.join(os.tmpdir(), "omp-accounts-")));
+	project = path.join(root, "work", "app");
+	mkdirSync(project, { recursive: true });
+	configFile = path.join(root, "accounts.config.json");
+	process.env.PI_CODING_AGENT_DIR = root;
+	stored = {};
+	flush.mockReset();
 });
 
-describe("parseRotationMode", () => {
-	test("accepts smart and default", () => {
-		expect(parseRotationMode("smart").policy).toBe("smart");
-		expect(parseRotationMode("default").policy).toBe("default");
-	});
-
-	test("deprecated on maps to smart with warning", () => {
-		const parsed = parseRotationMode("on");
-		expect(parsed.policy).toBe("smart");
-		expect(parsed.deprecated).toContain("smart");
-	});
-
-	test("deprecated off maps to default with warning", () => {
-		const parsed = parseRotationMode("off");
-		expect(parsed.policy).toBe("default");
-		expect(parsed.deprecated).toContain("default");
-	});
+afterEach(() => {
+	rmSync(root, { recursive: true, force: true });
+	if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+	else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
 });
 
-describe("accountLabel", () => {
-	test("prefers email", () => {
-		const account: OAuthAccountSummary = {
-			position: 0,
-			credentialId: 1,
-			email: "alice@example.com",
-			active: false,
-		};
-		expect(accountLabel(account)).toBe("alice@example.com");
-	});
+const TEAM = "email:a@example.com|org:team";
+const PERSONAL = "email:a@example.com|org:me";
 
-	test("adds meaningful org name", () => {
-		const account: OAuthAccountSummary = {
-			position: 0,
-			credentialId: 1,
-			email: "alice@example.com",
-			orgName: "Example Org",
-			active: false,
-		};
-		expect(accountLabel(account)).toBe("alice@example.com (Example Org)");
-	});
-
-	test("skips redundant default org name", () => {
-		const account: OAuthAccountSummary = {
-			position: 0,
-			credentialId: 1,
-			email: "alice@example.com",
-			orgName: "alice@example.com's Organization",
-			active: false,
-		};
-		expect(accountLabel(account)).toBe("alice@example.com");
-	});
-
-	test("falls back to orgName then accountId (kimi-style)", () => {
-		expect(
-			accountLabel({
-				position: 0,
-				credentialId: 2,
-				accountId: "kimi-user-abc123",
-				active: false,
-			}),
-		).toBe("kimi-user-abc123");
-	});
-});
-
-describe("decideRotation", () => {
-	test("pins when no active account", () => {
-		const best = { credentialId: 1, credentialType: "oauth", state: "healthy" as const, remainingFraction: 0.8 };
-		expect(decideRotation(undefined, best, 0.1).pin).toBe(true);
-	});
-
-	test("stays within margin", () => {
-		const active = { credentialId: 1, credentialType: "oauth", state: "healthy" as const, remainingFraction: 0.75 };
-		const best = { credentialId: 2, credentialType: "oauth", state: "healthy" as const, remainingFraction: 0.8 };
-		expect(decideRotation(active, best, 0.1).pin).toBe(false);
-	});
-});
-
-describe("parseModelFallbackCommand", () => {
-	test("bare tokens return status", () => {
-		expect(parseModelFallbackCommand([])).toEqual({ kind: "status" });
-	});
-
-	test("status and help verbs", () => {
-		expect(parseModelFallbackCommand(["status"])).toEqual({ kind: "status" });
-		expect(parseModelFallbackCommand(["help"])).toEqual({ kind: "help" });
-	});
-
-	test("set parses model, percent, and optional fallback", () => {
-		expect(parseModelFallbackCommand(["set", "claude-opus-4-6", "90", "anthropic/claude-sonnet-4-6"])).toEqual({
-			kind: "set",
-			modelKey: "claude-opus-4-6",
-			percent: 90,
-			fallback: "anthropic/claude-sonnet-4-6",
-		});
-	});
-
-	test("set without fallback", () => {
-		expect(parseModelFallbackCommand(["set", "gpt-5", "85"])).toEqual({
-			kind: "set",
-			modelKey: "gpt-5",
-			percent: 85,
-			fallback: undefined,
-		});
-	});
-
-	test("set rejects missing args and invalid percent", () => {
-		expect(parseModelFallbackCommand(["set", "model-only"]).kind).toBe("error");
-		expect(parseModelFallbackCommand(["set", "m", "0"]).kind).toBe("error");
-		expect(parseModelFallbackCommand(["set", "m", "101"]).kind).toBe("error");
-	});
-
-	test("set rejects a percent with trailing garbage instead of silently truncating it", () => {
-		expect(parseModelFallbackCommand(["set", "m", "90abc"]).kind).toBe("error");
-		expect(parseModelFallbackCommand(["set", "m", "90%"]).kind).toBe("error");
-		expect(parseModelFallbackCommand(["set", "m", "90,"]).kind).toBe("error");
-	});
-
-	test("unset requires model key", () => {
-		expect(parseModelFallbackCommand(["unset", "claude-opus-4-6"])).toEqual({
-			kind: "unset",
-			modelKey: "claude-opus-4-6",
-		});
-		expect(parseModelFallbackCommand(["unset"]).kind).toBe("error");
-	});
-
-	test("unknown action is error", () => {
-		expect(parseModelFallbackCommand(["nope"]).kind).toBe("error");
-	});
-});
-
-/** Parses a `set` command and narrows to the `set` variant, failing loudly if parsing didn't produce one. */
-function parseSet(...tokens: string[]): ModelFallbackSetParse {
-	const parsed = parseModelFallbackCommand(["set", ...tokens]);
-	if (parsed.kind !== "set") throw new Error("test setup failed");
-	return parsed;
-}
-
-/** Parses a command and returns its error message, failing loudly if parsing didn't produce an error. */
-function parseError(...tokens: string[]): string {
-	const parsed = parseModelFallbackCommand(tokens);
-	if (parsed.kind !== "error") throw new Error("test setup failed");
-	return parsed.message;
-}
-
-describe("mergeModelFallbackRule", () => {
-	test("a bare set with no fallback token keeps a previously configured fallback", () => {
-		const existing = { maxUsedFraction: 0.9, fallback: "anthropic/claude-sonnet-4-6" };
-		expect(mergeModelFallbackRule(existing, parseSet("claude-opus-4-6", "95"))).toEqual({
-			maxUsedFraction: 0.95,
-			fallback: "anthropic/claude-sonnet-4-6",
-		});
-	});
-
-	test("supplying a new fallback token replaces the previous one", () => {
-		const existing = { maxUsedFraction: 0.9, fallback: "anthropic/claude-sonnet-4-6" };
-		expect(mergeModelFallbackRule(existing, parseSet("claude-opus-4-6", "95", "gpt-5"))).toEqual({
-			maxUsedFraction: 0.95,
-			fallback: "gpt-5",
-		});
-	});
-
-	test("first set for a model with no fallback token has no fallback", () => {
-		expect(mergeModelFallbackRule(undefined, parseSet("claude-opus-4-6", "90"))).toEqual({
-			maxUsedFraction: 0.9,
-			fallback: undefined,
-		});
-	});
-});
-
-describe("formatCommandUsageError", () => {
-	test("prefixes both the Usage and Example lines with the invoking command path", () => {
-		expect(formatCommandUsageError(parseError("set", "opus"), "/model-fallback")).toBe(
-			"Usage: /model-fallback set <model> <percent> [fallback]\nExample: /model-fallback set claude-opus-4-6 90 anthropic/claude-sonnet-4-6",
-		);
-	});
-
-	test("uses the /accounts ceiling command path when called from that alias", () => {
-		expect(formatCommandUsageError(parseError("set", "opus"), "/accounts ceiling")).toBe(
-			"Usage: /accounts ceiling set <model> <percent> [fallback]\nExample: /accounts ceiling set claude-opus-4-6 90 anthropic/claude-sonnet-4-6",
-		);
-	});
-
-	test("a single-line message (no Example line) is still prefixed", () => {
-		expect(formatCommandUsageError(parseError("unset"), "/model-fallback")).toBe(
-			"Usage: /model-fallback unset <model>",
-		);
-	});
-
-	test("a $-containing commandPath is inserted literally, not reinterpreted as a replacement pattern", () => {
-		expect(formatCommandUsageError("Usage: unset <model>", "$&")).toBe("Usage: $& unset <model>");
-	});
-
-	test("passes through the percent-validation error unchanged (no Usage/Example line to prefix)", () => {
-		const message = parseError("set", "m", "0");
-		expect(formatCommandUsageError(message, "/model-fallback")).toBe(message);
-	});
-
-	test("passes through the unknown-action error unchanged ('Use set, ...' does not start with 'Usage: ')", () => {
-		const message = parseError("nope");
-		expect(formatCommandUsageError(message, "/model-fallback")).toBe(message);
-	});
-});
-
-describe("inline hints", () => {
-	const modelHint = buildSubcommandInlineHint([
-		{ name: "set", description: "set", usage: "<model> <percent> [fallback]" },
-		{ name: "unset", description: "unset", usage: "<model>" },
+/** Two accounts sharing one email, behind a fake with omp's restrict/permits semantics. */
+function harness(options: { cwd?: string; kind?: "main" | "sub"; sessionFile?: string } = {}) {
+	const hooks: Record<string, (event: unknown, ctx: unknown) => Promise<void>> = {};
+	const commands: Record<string, { handler: (args: string, ctx: unknown) => Promise<void> }> = {};
+	const output: string[] = [];
+	const accounts = [
+		{ position: 0, credentialId: 1, email: "a@example.com", accountId: "acc1", orgId: "team", orgName: "Team", active: true },
+		{ position: 1, credentialId: 2, email: "a@example.com", accountId: "acc2", orgId: "me", orgName: "Personal", active: false },
+	];
+	const keys = new Map([
+		[1, TEAM],
+		[2, PERSONAL],
 	]);
-	test("model-fallback set ghost text", () => {
-		expect(modelHint("se")).toBe("t <model> <percent> [fallback]");
+	const restrictions = new Map<string, { keys: string[]; lease: symbol }>();
+	const at = (provider: string, sessionId: string) => `${provider}/${sessionId}`;
+	const sessions = {
+		pin: mock((_provider: string, _sessionId: string, id: number) => {
+			for (const account of accounts) account.active = account.credentialId === id;
+			return true;
+		}),
+		release: mock(() => true),
+		sticky: () => ({ explicit: true }),
+		restrict: mock((provider: string, sessionId: string, allowed: string[]) => {
+			const lease = Symbol();
+			restrictions.set(at(provider, sessionId), { keys: allowed, lease });
+			return lease;
+		}),
+		unrestrict: (provider: string, sessionId: string, lease: symbol) => {
+			if (restrictions.get(at(provider, sessionId))?.lease === lease) restrictions.delete(at(provider, sessionId));
+		},
+		permits: (provider: string, sessionId: string, id: number) => {
+			const restriction = restrictions.get(at(provider, sessionId));
+			return !restriction || restriction.keys.includes(keys.get(id) ?? "");
+		},
+	};
+	const removeById = mock(async () => true);
+	const authStorage = {
+		oauth: { accounts: (provider: string) => (provider === "anthropic" ? accounts : []) },
+		sessions,
+		health: {
+			model: async () => ({
+				accounts: [
+					{ credentialId: 1, credentialType: "oauth", state: "healthy", remainingFraction: 0.2 },
+					{ credentialId: 2, credentialType: "oauth", state: "healthy", remainingFraction: 0.9 },
+				],
+			}),
+		},
+		credentials: {
+			removeById,
+			snapshot: () => ({ credentials: accounts.map(a => ({ id: a.credentialId, provider: "anthropic", identityKey: keys.get(a.credentialId)! })) }),
+		},
+		keys: { describe: () => "stored key" },
+		usage: { providerFor: () => ({}) },
+	};
+	const models = ["opus", "sonnet"].map(id => ({ provider: "anthropic", id, baseUrl: undefined }));
+	const setModel = mock(async () => true);
+	const ctx = {
+		cwd: options.cwd ?? project,
+		agent: { kind: options.kind ?? "main" },
+		sessionManager: { getSessionId: () => "sess1", getSessionFile: () => options.sessionFile },
+		modelRegistry: { authStorage },
+		model: models[0],
+		models: {
+			list: () => models,
+			resolve: (spec: string) => models.find(m => m.id === spec || `${m.provider}/${m.id}` === spec),
+		},
+		hasUI: true,
+		ui: { notify: (text: string) => void output.push(text), confirm: async () => true },
+		isIdle: () => true,
+	};
+	accountsExtension({
+		setLabel: () => {},
+		on: (name: string, fn: (typeof hooks)[string]) => void (hooks[name] = fn),
+		registerCommand: (name: string, def: (typeof commands)[string]) => void (commands[name] = def),
+		setModel,
+		pi: { settings: { flush } },
+	} as unknown as Parameters<typeof accountsExtension>[0]);
+	return {
+		accounts,
+		output,
+		sessions,
+		removeById,
+		setModel,
+		ctx,
+		fire: (name: string) => hooks[name]!({}, ctx),
+		run: async (line: string) => {
+			output.length = 0;
+			const [name, ...args] = line.split(" ");
+			await commands[name!]!.handler(args.join(" "), ctx);
+			return output.join("\n");
+		},
+		allowed: () => restrictions.get("anthropic/sess1")?.keys,
+	};
+}
+
+describe("account choice stays with omp", () => {
+	test("turns never pin an account or switch the model, whatever the old config says", async () => {
+		writeFileSync(configFile, JSON.stringify({ rotationPolicy: "smart", rotationMargin: 0.1, models: {} }));
+		const h = harness();
+		await h.fire("session_start");
+		await h.fire("before_agent_start");
+		await h.fire("turn_start");
+		expect(h.sessions.pin).not.toHaveBeenCalled();
+		expect(h.setModel).not.toHaveBeenCalled();
 	});
-	test("accounts ceiling delegates to model-fallback hints", () => {
-		expect(accountsInlineHint("ceiling se")).toBe("t <model> <percent> [fallback]");
-		expect(accountsInlineHint("li")).toBe("st [provider|all]");
+
+	test("a manual pin survives the next turns", async () => {
+		const h = harness();
+		await h.fire("session_start");
+		await h.run("accounts set 1");
+		await h.fire("before_agent_start");
+		await h.fire("turn_start");
+		expect(h.sessions.pin.mock.calls).toEqual([["anthropic", "sess1", 1]]);
+	});
+
+	test("reports a switch between two accounts with the same email, but not the user's own pin", async () => {
+		const h = harness();
+		await h.fire("session_start");
+		await h.run("accounts set 2");
+		h.output.length = 0;
+		await h.fire("turn_start");
+		expect(h.output).toEqual([]);
+		h.accounts[0]!.active = true;
+		h.accounts[1]!.active = false;
+		await h.fire("turn_start");
+		expect(h.output.join()).toContain("2. a@example.com (Personal) → 1. a@example.com (Team)");
+	});
+
+	test("logout removes the selected credential", async () => {
+		const h = harness();
+		await h.run("accounts logout 2");
+		expect(h.removeById).toHaveBeenCalledWith("anthropic", 2);
 	});
 });
 
-// -----------------------------------------------------------------------------
-// Regression test for the "authOf(ctx).getOAuthAccountIdentity is not a
-// function" class of bug: AuthStorageLike drifting from the real namespaced
-// AuthStorage facade (.oauth/.sessions/.health/.credentials/.keys). Exercises
-// every AuthStorageLike method through the actual registered hooks and the
-// /accounts command handler against a mock shaped exactly like the real
-// facade, so a future rename/move of any method fails loudly here instead of
-// at runtime in a user's session.
-// -----------------------------------------------------------------------------
-describe("accountsExtension against the namespaced AuthStorage facade", () => {
-	/** Minimal structural shape this test needs from ExtensionContext/ExtensionCommandContext. */
-	interface TestCtx {
-		sessionManager: { getSessionId(): string };
-		modelRegistry: { authStorage: unknown };
-		model: { provider: string; id: string; baseUrl: string | undefined };
-		models: { list(): Array<{ provider: string; id: string }> };
-		hasUI: boolean;
-		isIdle(): boolean;
-	}
+describe("config file", () => {
+	test("an update keeps what another session wrote and leaves no temporary file", () => {
+		updateConfig(config => void (config.projects["/a"] = { anthropic: [TEAM] }));
+		updateConfig(config => void (config.projects["/b"] = { anthropic: [PERSONAL] }));
+		expect(Object.keys(parseConfig(readFileSync(configFile, "utf8")).projects)).toEqual(["/a", "/b"]);
+		expect(readdirSync(root).filter(name => name.includes("tmp"))).toEqual([]);
+	});
 
-	/** Minimal structural shape this test needs from ExtensionAPI. */
-	interface TestPi {
-		setLabel(label: string): void;
-		on(name: string, fn: (event: unknown, ctx: TestCtx) => unknown): void;
-		registerCommand(name: string, def: { handler: (args: string, ctx: TestCtx) => unknown }): void;
-	}
+	test("a malformed file is reported, and backed up before it is replaced", async () => {
+		writeFileSync(configFile, '{"projects": ');
+		const h = harness();
+		await h.fire("before_agent_start");
+		expect(h.output.join()).toContain("NOT applied");
+		await h.run("accounts project allow 1");
+		const backup = readdirSync(root).find(name => name.includes(".invalid-"));
+		expect(readFileSync(path.join(root, backup!), "utf8")).toBe('{"projects": ');
+		expect(h.allowed()).toEqual([TEAM]);
+	});
 
-	// A model id that cannot collide with a real developer's accounts.config.json
-	// ceiling rules: loadConfig() reads that file eagerly at module import time
-	// (no test seam), so `turn_start` -> applyCeiling must be a guaranteed no-op
-	// regardless of the machine's real config content.
-	const TEST_MODEL_ID = "test-model-no-ceiling-rule-can-match-this-9c1f3a";
+	test("a rule of the wrong shape is an error, not an absent rule", () => {
+		expect(() => parseConfig('{"projects":{"/a":{"anthropic":"x"}}}')).toThrow("identity keys");
+	});
+});
 
-	function buildHarness() {
-		const hooks: Record<string, (event: unknown, ctx: TestCtx) => unknown> = {};
-		const commands: Record<string, { handler: (args: string, ctx: TestCtx) => unknown }> = {};
-		const pi: TestPi = {
-			setLabel: () => {},
-			on: (name, fn) => {
-				hooks[name] = fn;
-			},
-			registerCommand: (name, def) => {
-				commands[name] = def;
-			},
-		};
-		// TestPi models only the ExtensionAPI surface this extension calls; the real
-		// type comes from an external package this repo doesn't depend on for types.
-		accountsExtension(pi as unknown as Parameters<typeof accountsExtension>[0]);
+describe("/accounts project", () => {
+	test("allow restricts this session and later ones, below the directory too", async () => {
+		await harness().run("accounts project allow 2");
+		const nested = path.join(project, "packages", "x");
+		mkdirSync(nested, { recursive: true });
+		const h = harness({ cwd: nested });
+		await h.fire("session_start");
+		expect(h.allowed()).toEqual([PERSONAL]);
+		expect(await h.run("accounts set 1")).toContain("not allowed here");
+		expect(h.sessions.pin).not.toHaveBeenCalled();
+	});
 
-		// Only "anthropic" has stored accounts; any other provider is empty, which
-		// exercises the keys.describe fallback branch below.
-		const accounts: OAuthAccountSummary[] = [
-			{ position: 0, credentialId: 1, email: "a@example.com", accountId: "acc1", active: true },
-			{ position: 1, credentialId: 2, email: "b@example.com", accountId: "acc2", active: false },
-		];
-		const authStorage = {
-			oauth: {
-				accounts: mock((provider: string) => (provider === "anthropic" ? accounts : [])),
-				identity: mock(() => ({ email: "a@example.com", accountId: "acc1" })),
+	test("does not affect a sibling directory with the same prefix", async () => {
+		await harness().run("accounts project allow 2");
+		const sibling = `${project}-other`;
+		mkdirSync(sibling);
+		const h = harness({ cwd: sibling });
+		await h.fire("session_start");
+		expect(h.allowed()).toBeUndefined();
+	});
+
+	test("the nearest directory wins per provider", () => {
+		const rules = effectiveRules({ "/w": { anthropic: ["a"], codex: ["c"] }, "/w/app": { anthropic: ["b"] } }, "/w/app/src");
+		expect(rules.get("anthropic")).toEqual({ dir: "/w/app", keys: ["b"] });
+		expect(rules.get("codex")).toEqual({ dir: "/w", keys: ["c"] });
+	});
+
+	test("clear lifts the restriction in the running session", async () => {
+		const h = harness();
+		await h.run("accounts project allow 2");
+		await h.run("accounts project clear");
+		expect(h.allowed()).toBeUndefined();
+		expect(parseConfig(readFileSync(configFile, "utf8")).projects).toEqual({});
+	});
+
+	test("a rule whose account is logged out still blocks the others", async () => {
+		writeFileSync(configFile, JSON.stringify({ projects: { [project]: { anthropic: ["email:gone@example.com"] } } }));
+		const h = harness();
+		await h.fire("session_start");
+		expect(h.allowed()).toEqual(["email:gone@example.com"]);
+		expect(await h.run("accounts project")).toContain("not logged in");
+	});
+
+	test("a rule changed by another session applies at the next prompt", async () => {
+		const h = harness();
+		await h.fire("session_start");
+		await harness().run("accounts project allow 1");
+		await h.fire("before_agent_start");
+		expect(h.allowed()).toEqual([TEAM]);
+	});
+
+	test("never widens an omp agent pool, and gives it back on clear", async () => {
+		const h = harness();
+		h.sessions.restrict("anthropic", "sess1", [TEAM]);
+		await h.run("accounts project allow 2");
+		expect(h.allowed()).toEqual([]);
+		await h.run("accounts project clear");
+		expect(h.allowed()).toEqual([TEAM]);
+	});
+
+	test("a subagent in a worktree elsewhere follows the main session's directory", async () => {
+		await harness().run("accounts project allow 2");
+		await harness().fire("session_start");
+		const worktree = path.join(root, "worktree");
+		mkdirSync(worktree);
+		const sub = harness({ cwd: worktree, kind: "sub" });
+		await sub.fire("session_start");
+		expect(sub.allowed()).toEqual([PERSONAL]);
+	});
+
+	test("the main directory can be read from a nested subagent's session file", () => {
+		writeFileSync(path.join(root, "main.jsonl"), `${JSON.stringify({ type: "title" })}\n${JSON.stringify({ type: "session", cwd: project })}\n`);
+		mkdirSync(path.join(root, "main", "Child"), { recursive: true });
+		writeFileSync(path.join(root, "main", "Child.jsonl"), `${JSON.stringify({ type: "session", cwd: "/worktree" })}\n`);
+		expect(mainCwdFromSessionFile(path.join(root, "main", "Child", "Grandchild.jsonl"))).toBe(project);
+		expect(mainCwdFromSessionFile(path.join(root, "main.jsonl"))).toBeUndefined();
+	});
+
+	test("shutdown releases the restriction", async () => {
+		const h = harness();
+		await h.run("accounts project allow 2");
+		await h.fire("session_shutdown");
+		expect(h.allowed()).toBeUndefined();
+	});
+});
+
+describe("/accounts policy", () => {
+	test("names one of two accounts sharing an email, and updates in place", async () => {
+		const h = harness();
+		await h.run("accounts policy set 2 priority=5");
+		await h.run("accounts policy set 2 reserve=20 reclaim=50");
+		expect(stored["auth.accountPolicies"]).toEqual([
+			{
+				provider: "anthropic",
+				account: { email: "a@example.com", accountId: "acc2", orgId: "me" },
+				priority: 5,
+				reservePct: 20,
+				reclaimAbovePct: 50,
 			},
-			sessions: {
-				pin: mock(() => true),
-				release: mock(() => true),
-			},
-			health: {
-				model: mock(async () => ({
-					state: "healthy" as const,
-					accounts: [
-						{ credentialId: 1, credentialType: "oauth", state: "healthy" as const, remainingFraction: 0.8 },
-						{ credentialId: 2, credentialType: "oauth", state: "healthy" as const, remainingFraction: 0.5 },
-					],
-				})),
-			},
-			credentials: {
-				removeById: mock(async () => true),
-				all: mock(() => ({ anthropic: [{}] })),
-			},
-			keys: {
-				describe: mock(() => "stored key"),
-			},
-		};
-		function ctx(): TestCtx {
-			return {
-				sessionManager: { getSessionId: () => "sess1" },
-				modelRegistry: { authStorage },
-				model: { provider: "anthropic", id: TEST_MODEL_ID, baseUrl: undefined },
-				models: { list: () => [{ provider: "anthropic", id: TEST_MODEL_ID }] },
-				hasUI: false,
-				isIdle: () => true,
-			};
+		]);
+		await h.run("accounts policy unset 2");
+		expect(stored["auth.accountPolicies"]).toEqual([]);
+	});
+
+	test("refuses values omp would fail to start on", async () => {
+		const h = harness();
+		expect(await h.run("accounts policy set 1 reclaim=10")).toContain("above the account's reserve (10%)");
+		expect(stored["auth.accountPolicies"]).toBeUndefined();
+		await h.run("accounts policy set 1 reclaim=30");
+		expect(await h.run("model-fallback reserve 30")).toContain("must stay below");
+		expect(stored["retry.usageReservePct"]).toBeUndefined();
+	});
+
+	test("checks ranges and rejects unknown options", () => {
+		expect(policyError({ provider: "p", account: {}, reservePct: 101 }, 10)).toBeDefined();
+		expect(policyError({ provider: "p", account: {}, reservePct: 20, reclaimAbovePct: 21 }, 10)).toBeUndefined();
+		expect(parsePolicyFields(["priority=-1"])).toEqual({ fields: { priority: -1 } });
+		expect(parsePolicyFields(["weight=1"])).toHaveProperty("error");
+	});
+});
+
+describe("/model-fallback", () => {
+	test("set stores an ordered canonical chain and turns quota-aware fallback on", async () => {
+		const h = harness();
+		await h.run("model-fallback set opus sonnet:low");
+		expect(stored["retry.fallbackChains"]).toEqual({ "anthropic/opus": ["anthropic/sonnet:low"] });
+		expect(stored["retry.usageAwareFallback"]).toBe(true);
+		await h.run("model-fallback unset opus");
+		expect(stored["retry.fallbackChains"]).toEqual({});
+	});
+
+	test("rejects unknown models and a model falling back to itself", async () => {
+		const h = harness();
+		expect(await h.run("model-fallback set opus nope")).toContain("Unknown model: nope");
+		expect(await h.run("model-fallback set opus anthropic/opus")).toContain("its own fallback");
+		expect(stored).toEqual({});
+	});
+
+	test("the old percent syntax explains the replacement", () => {
+		const parsed = parseModelFallbackCommand(["set", "opus", "90", "sonnet"]);
+		expect(parsed.kind === "error" && parsed.message).toContain("/model-fallback reserve");
+	});
+
+	test("reserve accepts 0-100 only", () => {
+		expect(parseModelFallbackCommand(["reserve", "15"])).toEqual({ kind: "reserve", percent: 15 });
+		for (const bad of [undefined, "101", "-1", "10abc"]) {
+			expect(parseModelFallbackCommand(["reserve", ...(bad ? [bad] : [])]).kind).toBe("error");
 		}
-		return { hooks, commands, authStorage, ctx };
-	}
-
-	test("session_start and turn_start hooks are registered and resolve through oauth/health", async () => {
-		const { hooks, authStorage, ctx } = buildHarness();
-		expect(hooks.session_start).toBeDefined();
-		expect(hooks.turn_start).toBeDefined();
-		await hooks.session_start!({}, ctx());
-		await hooks.turn_start!({}, ctx());
-		// turn_start always calls oauth.accounts (via refreshCompletionCache) and
-		// applyCeiling, which no-ops before ever calling health.model because
-		// TEST_MODEL_ID matches no configured ceiling rule.
-		expect(authStorage.oauth.accounts).toHaveBeenCalled();
 	});
 
-	test("/accounts list calls oauth.accounts; /accounts list <empty provider> falls through to keys.describe", async () => {
-		const { commands, authStorage, ctx } = buildHarness();
-		expect(commands.accounts).toBeDefined();
-		await commands.accounts.handler("list", ctx());
-		expect(authStorage.oauth.accounts).toHaveBeenCalledWith("anthropic", "sess1");
-
-		await commands.accounts.handler("list some-other-provider", ctx());
-		expect(authStorage.oauth.accounts).toHaveBeenCalledWith("some-other-provider", "sess1");
-		expect(authStorage.keys.describe).toHaveBeenCalledWith("some-other-provider", "sess1");
+	test("old ceilings move to omp settings once; unresolvable ones stay", async () => {
+		writeFileSync(
+			configFile,
+			JSON.stringify({
+				rotationPolicy: "smart",
+				models: { opus: { maxUsedFraction: 0.8, fallback: "sonnet" }, gone: { maxUsedFraction: 0.5, fallback: "sonnet" } },
+			}),
+		);
+		const h = harness();
+		await h.fire("session_start");
+		expect(stored["retry.fallbackChains"]).toEqual({ "anthropic/opus": ["anthropic/sonnet"] });
+		expect(stored["retry.usageReservePct"]).toBe(20);
+		expect(Object.keys(parseConfig(readFileSync(configFile, "utf8")).models)).toEqual(["gone"]);
+		await h.run("model-fallback unset gone");
+		expect(parseConfig(readFileSync(configFile, "utf8")).models).toEqual({});
 	});
 
-	test("/accounts set pins through sessions.pin", async () => {
-		const { commands, authStorage, ctx } = buildHarness();
-		await commands.accounts.handler("set 1", ctx());
-		expect(authStorage.sessions.pin).toHaveBeenCalledWith("anthropic", "sess1", 1);
+	test("old ceilings survive when omp cannot save its settings", async () => {
+		const legacy = JSON.stringify({ models: { opus: { maxUsedFraction: 0.8, fallback: "sonnet" } } });
+		writeFileSync(configFile, legacy);
+		flush.mockRejectedValue(new Error("disk full"));
+		const h = harness();
+		await h.fire("session_start");
+		expect(readFileSync(configFile, "utf8")).toBe(legacy);
+		expect(h.output.join()).toContain("disk full");
 	});
 
-	test("/accounts unset releases through sessions.release without touching stored config", async () => {
-		const { commands, authStorage, ctx } = buildHarness();
-		await commands.accounts.handler("unset", ctx());
-		expect(authStorage.sessions.release).toHaveBeenCalledWith("anthropic", "sess1");
+	test("migration keeps a chain and reserve the user already set", async () => {
+		stored = { "retry.fallbackChains": { "anthropic/opus": ["x/y"] }, "retry.usageReservePct": 5 };
+		writeFileSync(configFile, JSON.stringify({ models: { opus: { maxUsedFraction: 0.8, fallback: "sonnet" } } }));
+		await harness().fire("session_start");
+		expect(stored).toEqual({ "retry.fallbackChains": { "anthropic/opus": ["x/y"] }, "retry.usageReservePct": 5 });
+	});
+});
+
+describe("labels and hints", () => {
+	test("a default organization name adds nothing to the email", () => {
+		const account = { position: 0, credentialId: 1, email: "u@x.io", active: false };
+		expect(accountLabel({ ...account, orgName: "Acme" })).toBe("u@x.io (Acme)");
+		expect(accountLabel({ ...account, orgName: "u@x.io's Organization" })).toBe("u@x.io");
+		expect(accountLabel({ ...account, email: undefined, accountId: "acc" })).toBe("acc");
 	});
 
-	test("/accounts rotation status reads identity through oauth.identity without touching stored config", async () => {
-		const { commands, authStorage, ctx } = buildHarness();
-		await commands.accounts.handler("rotation status", ctx());
-		expect(authStorage.oauth.identity).toHaveBeenCalled();
-	});
-
-	test("/accounts logout releases and removes through sessions.release + credentials.removeById", async () => {
-		const { commands, authStorage, ctx } = buildHarness();
-		await commands.accounts.handler("logout 1", ctx());
-		expect(authStorage.sessions.release).toHaveBeenCalledWith("anthropic", "sess1");
-		expect(authStorage.credentials.removeById).toHaveBeenCalledWith("anthropic", 1);
+	test("inline hint completes the name, then shows remaining arguments", () => {
+		const hint = buildSubcommandInlineHint([{ name: "set", description: "", usage: "<model> <fallback>" }]);
+		expect(hint("se")).toBe("t <model> <fallback>");
+		expect(hint("set opus")).toBe("<fallback>");
 	});
 });
