@@ -1,7 +1,7 @@
 /**
  * accounts — multi-OAuth-account management for omp.
  *
- * Installed as an omp plugin (`omp plugin install git+https://git.hyperide.ai/ultrabricks/omp-accounts.git`)
+ * Installed as an omp plugin (`omp plugin install git+https://github.com/gonchik/omp-accounts.git`)
  * or dropped into ~/.omp/agent/extensions/accounts/ for native auto-discovery.
  *
  * omp itself picks the account for every request. This extension only configures

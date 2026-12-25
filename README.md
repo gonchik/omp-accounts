@@ -9,7 +9,7 @@ Requires omp with `sessions.restrict` and the settings registry. Tested on **omp
 ## Installation
 
 ```sh
-omp plugin install git+https://git.hyperide.ai/ultrabricks/omp-accounts.git
+omp plugin install git+https://github.com/gonchik/omp-accounts.git
 omp plugin upgrade omp-accounts   # after releases
 ```
 

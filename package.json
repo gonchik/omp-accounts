@@ -11,7 +11,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://git.hyperide.ai/ultrabricks/omp-accounts.git"
+    "url": "https://github.com/gonchik/omp-accounts.git"
   },
   "keywords": [
     "omp",
@@ -23,9 +23,9 @@
   "author": "alex-mextner",
   "license": "MIT",
   "bugs": {
-    "url": "https://git.hyperide.ai/ultrabricks/omp-accounts/issues"
+    "url": "https://github.com/gonchik/omp-accounts/issues"
   },
-  "homepage": "https://git.hyperide.ai/ultrabricks/omp-accounts",
+  "homepage": "https://github.com/gonchik/omp-accounts",
   "scripts": {
     "test": "bun test"
   }
